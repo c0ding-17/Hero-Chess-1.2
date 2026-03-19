@@ -1,0 +1,677 @@
+import pygame
+import chess
+import math
+import sys
+import os
+from typing import Optional, List, Dict, Tuple, Any
+
+pygame.init()
+
+# ---------------- CONFIG ----------------
+WIDTH, HEIGHT = 720, 800
+SQ = WIDTH // 8
+screen = pygame.display.set_mode((WIDTH, HEIGHT))
+pygame.display.set_caption("Hero Chess (Christopher, Arthur, Hamish, George)")
+
+font = pygame.font.SysFont("arial", 28)
+
+# Colors
+WHITE = (240, 217, 181)
+BROWN = (181, 136, 99)
+GREEN = (80, 200, 120)
+RED = (220, 70, 70)
+YELLOW = (240, 240, 100)
+PURPLE = (155, 70, 255)
+PURPLE_DARK = (90, 35, 160)
+
+VALUES = {1: 100, 2: 320, 3: 330, 4: 500, 5: 900, 6: 20000}
+ABILITY_COOLDOWNS = {"pawn":3,"knight":3,"bishop":5,"rook":5,"queen":3,"king":8}
+ABILITY_COSTS = {"pawn":2,"knight":2,"bishop":3,"rook":2,"queen":3,"king":4}
+
+# ---------------- LOAD PIECES ----------------
+pieces_img = {}
+piece_names = ["pawn","knight","bishop","rook","queen","king"]
+colors = ["white","black"]
+
+for color in colors:
+    for name in piece_names:
+        key = f"{color}_{name}"
+        path = os.path.join("pieces", f"{key}.png")
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Missing image: {path}")
+        img = pygame.image.load(path)
+        pieces_img[key] = pygame.transform.smoothscale(img, (SQ, SQ))
+
+# ---------------- WIN/LOSE MECHANISM ----------------
+def show_end_screen(screen, font, message):
+    """
+    Display a full-screen win/lose message.
+    Waits for any key or mouse click to exit.
+    """
+    screen.fill((30, 30, 30))  # dark background
+    # Main message
+    text = font.render(message, True, (255, 0, 0))
+    screen.blit(text, (WIDTH//2 - text.get_width()//2, HEIGHT//2 - text.get_height()//2))
+    # Optional instructions
+    info = font.render("Press any key or click to exit", True, (255, 255, 255))
+    screen.blit(info, (WIDTH//2 - info.get_width()//2, HEIGHT//2 + 50))
+    pygame.display.flip()
+    
+    # Wait for input to exit
+    waiting = True
+    while waiting:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit()
+                sys.exit()
+            elif event.type == pygame.KEYDOWN or event.type == pygame.MOUSEBUTTONDOWN:
+                waiting = False
+
+                
+# ---------------- MAIN GAME CLASS ----------------
+class AbilityChess:
+    def __init__(self):
+        self.board = chess.Board()
+        self.turn = "white"
+        self.selected: Optional[int] = None
+        self.legal_moves: List[chess.Move] = []
+
+        self.elixir: Dict[str,int] = {"white":5,"black":5}
+        # counts how many moves each player has taken (for regen cadence)
+        self.move_counter: Dict[str,int] = {"white":0,"black":0}
+        self.cooldowns: Dict[str,Dict[str,int]] = {
+            "white": {k:0 for k in ABILITY_COOLDOWNS},
+            "black": {k:0 for k in ABILITY_COOLDOWNS}
+        }
+
+        self.toppled_pawns: Dict[str,List[Dict]] = {"white":[],"black":[]}
+        self.extra_turns: Dict[str,int] = {"white":0,"black":0}  # remaining extra moves this turn
+        self.speech_turns: Dict[str,int] = {"white":0,"black":0}  # remaining future turns with 2-move advantage
+        self.effects: List[Dict] = []
+
+        # ability interaction state (click-based)
+        # examples:
+        # {"type":"queen_target","from":sq}
+        # {"type":"knight_first","from":sq}
+        # {"type":"knight_second","from":sq,"via":sq1}
+        # {"type":"bishop_dir","from":sq}
+        # {"type":"rook_target","from":sq}
+        # {"type":"pawn_corpse_select"}
+        # {"type":"pawn_target","corpse_sq":sq}
+        self.mode: Optional[Dict[str,Any]] = None
+
+        self.ai_depth = 2
+        self.human_color = "white"
+
+    # ---------------- DRAW ----------------
+    def draw_board(self):
+        for r in range(8):
+            for c in range(8):
+                color = WHITE if (r+c)%2==0 else BROWN
+                pygame.draw.rect(screen,color,(c*SQ,r*SQ,SQ,SQ))
+
+    def draw_highlights(self):
+        if self.selected is not None:
+            r = 7 - self.selected//8
+            c = self.selected%8
+            pygame.draw.rect(screen,GREEN,(c*SQ,r*SQ,SQ,SQ),4)
+        for m in self.legal_moves:
+            r = 7 - m.to_square//8
+            c = m.to_square%8
+            pygame.draw.circle(screen,YELLOW,(c*SQ+SQ//2,r*SQ+SQ//2),10)
+
+    def draw_pieces(self):
+        for sq in chess.SQUARES:
+            p = self.board.piece_at(sq)
+            if p:
+                r = 7 - sq//8
+                c = sq % 8
+                color = "white" if p.color else "black"
+                type_map = {1:"pawn",2:"knight",3:"bishop",4:"rook",5:"queen",6:"king"}
+                key = f"{color}_{type_map[p.piece_type]}"
+                screen.blit(pieces_img[key], (c*SQ, r*SQ))
+        # toppled pawns (draw for both players)
+        for color, circles in (("white",(170,170,170)), ("black",(90,90,90))):
+            for pawn in self.toppled_pawns[color]:
+                pygame.draw.circle(screen, circles, self.sq_to_pos(pawn["sq"]), 15, 0)
+                pygame.draw.circle(screen, (30,30,30), self.sq_to_pos(pawn["sq"]), 15, 2)
+
+    def draw_ui(self):
+        pygame.draw.rect(screen,(30,30,30),(0,720,720,80))
+        txt = f"{self.turn.upper()} | Elixir: {self.elixir[self.turn]}"
+        screen.blit(font.render(txt,True,(255,255,255)),(10,730))
+        abilities = "1:Knight 2:Bishop 3:Rook 4:Queen 5:King 6:Pawn"
+        screen.blit(font.render(abilities,True,(200,200,200)),(10,760))
+        cds = self.cooldowns[self.turn]
+        cd_txt = f"CDs P{cds['pawn']} N{cds['knight']} B{cds['bishop']} R{cds['rook']} Q{cds['queen']} K{cds['king']}"
+        screen.blit(font.render(cd_txt,True,(200,200,200)),(380,730))
+
+        # Elixir bars (purple), one per side
+        bar_x, bar_w, bar_h = 10, 260, 14
+        max_vis = 10  # visual cap; number still shows true elixir
+        for i, color in enumerate(("white","black")):
+            y = 720 + 40 + i * 18
+            pygame.draw.rect(screen, (60, 60, 60), (bar_x, y, bar_w, bar_h), border_radius=4)
+            fill = min(self.elixir[color], max_vis) / max_vis
+            pygame.draw.rect(screen, PURPLE_DARK if color=="black" else PURPLE, (bar_x, y, int(bar_w * fill), bar_h), border_radius=4)
+            label = f"{color[0].upper()}: {self.elixir[color]}"
+            screen.blit(font.render(label, True, (220,220,220)), (bar_x + bar_w + 10, y - 7))
+
+        if self.mode:
+            prompt = self._mode_prompt(self.mode)
+            if prompt:
+                screen.blit(font.render(prompt,True,(240,240,100)),(380,760))
+
+    def draw_effects(self):
+        for e in self.effects:
+            if e["type"]=="laser":
+                pygame.draw.line(screen,RED,e["start"],e["end"],3)
+            elif e["type"]=="boom":
+                pygame.draw.circle(screen,RED,e["pos"],e["r"],2)
+                e["r"]+=2
+
+    # ---------------- HELPERS ----------------
+    @staticmethod
+    def _color_bool(color: str) -> bool:
+        return color == "white"
+
+    @staticmethod
+    def sq_to_pos(sq:int):
+        r = 7 - sq//8
+        c = sq %8
+        return (c*SQ+SQ//2,r*SQ+SQ//2)
+
+    @staticmethod
+    def get_square(pos):
+        x,y = pos
+        if y>720: return None
+        return chess.square(x//SQ,7-(y//SQ))
+
+    def can_use_ability(self,name:str,cost:int)->bool:
+        return self.elixir[self.turn]>=cost and self.cooldowns[self.turn][name]==0
+
+    def _mode_prompt(self, mode: Dict[str,Any]) -> str:
+        t = mode.get("type")
+        if t == "queen_target":
+            return "Queen Jump: click an empty square"
+        if t == "rook_target":
+            return "Rook Cannon: click a target in line-of-sight"
+        if t == "bishop_dir":
+            return "Bishop Laser: click a square on a diagonal to choose direction"
+        if t == "knight_first":
+            return "Double Hop: click first hop (no capture, no check)"
+        if t == "knight_second":
+            return "Double Hop: click second hop"
+        if t == "pawn_corpse_select":
+            return "Respawn: click one of your toppled pawns"
+        if t == "pawn_target":
+            return "Respawn: click an empty square to place pawn"
+        return ""
+
+    def _decrement_cooldowns_for(self, color: str):
+        for k in self.cooldowns[color]:
+            if self.cooldowns[color][k] > 0:
+                self.cooldowns[color][k] -= 1
+
+    def _tick_toppled_for(self, color: str):
+        for pawn in self.toppled_pawns[color]:
+            pawn["timer"] -= 1
+        self.toppled_pawns[color] = [p for p in self.toppled_pawns[color] if p["timer"] > 0]
+
+    def _add_toppled_pawn(self, color: str, sq: int):
+        # keep multiple corpses; they last 3 of that player's turns
+        self.toppled_pawns[color].append({"sq": sq, "timer": 3})
+
+    def _capture_square(self, move: chess.Move) -> Optional[int]:
+        if not self.board.is_capture(move):
+            return None
+        if self.board.is_en_passant(move):
+            # captured pawn is behind the destination square
+            direction = -1 if self.board.turn else 1  # white to move captures upwards (+rank)
+            cap_sq = move.to_square + (8 * direction)
+            return cap_sq
+        return move.to_square
+
+    def _remove_piece_at(self, sq: int):
+        p = self.board.piece_at(sq)
+        if not p:
+            return
+        if p.piece_type == chess.PAWN:
+            color = "white" if p.color else "black"
+            self._add_toppled_pawn(color, sq)
+        self.board.remove_piece_at(sq)
+
+    def _flip_board_turn(self):
+        self.board.turn = not self.board.turn
+
+    def _check_game_over(self):
+        if self.board.is_checkmate():
+            winner = "black" if self.board.turn else "white"  # side to move is checkmated
+            if winner == self.human_color:
+                show_end_screen(screen, font, "YOU WIN!")
+            else:
+                show_end_screen(screen, font, "YOU LOSE!")
+            pygame.quit()
+            sys.exit()
+        if self.board.is_stalemate():
+            show_end_screen(screen, font, "DRAW!")
+            pygame.quit()
+            sys.exit()
+        if self.board.is_insufficient_material() or self.board.can_claim_threefold_repetition() or self.board.can_claim_fifty_moves():
+            show_end_screen(screen, font, "DRAW!")
+            pygame.quit()
+            sys.exit()
+
+    def _end_move_and_advance_turn(self):
+        # cleanup effects quickly so visuals don't linger forever
+        self.effects = self.effects[-30:]
+
+        mover = self.turn
+        self.move_counter[mover] += 1
+        if self.move_counter[mover] % 2 == 0:
+            self.elixir[mover] += 1
+
+        # end of a player's "turn" means: their extra moves are consumed OR they didn't have any
+        if self.extra_turns[mover] > 0:
+            self.extra_turns[mover] -= 1
+            # keep the same side to move in python-chess as well
+            self.board.turn = self._color_bool(mover)
+            self._check_game_over()
+            return
+
+        # now truly switch to the other player
+        self.turn = "black" if self.turn == "white" else "white"
+        self.board.turn = self._color_bool(self.turn)
+        self.selected = None
+        self.legal_moves = []
+        self.mode = None
+
+        # apply turn-based timers for the player who is about to act
+        self._decrement_cooldowns_for(self.turn)
+        self._tick_toppled_for(self.turn)
+
+        # if inspirational speech is active, grant 1 extra move for this turn
+        if self.speech_turns[self.turn] > 0:
+            self.extra_turns[self.turn] = 1
+            self.speech_turns[self.turn] -= 1
+        self._check_game_over()
+
+    def _push_move(self, move: chess.Move) -> bool:
+        if move not in self.board.legal_moves:
+            return False
+        cap_sq = self._capture_square(move)
+        if cap_sq is not None:
+            self._remove_piece_at(cap_sq)
+        self.board.push(move)
+        return True
+
+    # ---------------- TURN ----------------
+    def next_turn(self):
+        # kept for compatibility; use centralized end-move handling
+        self._end_move_and_advance_turn()
+
+    # ---------------- AI ----------------
+    def evaluate(self)->int:
+        score=0
+        for sq in chess.SQUARES:
+            p = self.board.piece_at(sq)
+            if p:
+                val = VALUES[p.piece_type]
+                score += val if p.color else -val
+        return score
+
+    def minimax(self,depth:int,alpha:float,beta:float,maxing:bool):
+        if depth==0 or self.board.is_game_over():
+            return self.evaluate(),None
+        best_move=None
+        if maxing:
+            max_eval=-math.inf
+            for m in self.board.legal_moves:
+                self.board.push(m)
+                val,_=self.minimax(depth-1,alpha,beta,False)
+                self.board.pop()
+                if val>max_eval:
+                    max_eval,best_move=val,m
+                alpha=max(alpha,val)
+                if beta<=alpha: break
+            return max_eval,best_move
+        else:
+            min_eval=math.inf
+            for m in self.board.legal_moves:
+                self.board.push(m)
+                val,_=self.minimax(depth-1,alpha,beta,True)
+                self.board.pop()
+                if val<min_eval:
+                    min_eval,best_move=val,m
+                beta=min(beta,val)
+                if beta<=alpha: break
+            return min_eval,best_move
+
+    def ai_move(self):
+        _,move=self.minimax(self.ai_depth,-math.inf,math.inf,False)
+        if move:
+            # record pawn corpse for captures (AI doesn't use abilities)
+            cap_sq = self._capture_square(move)
+            if cap_sq is not None:
+                self._remove_piece_at(cap_sq)
+            self.board.push(move)
+
+    # ---------------- ABILITIES ----------------
+    def pawn_respawn_begin(self):
+        if not self.can_use_ability("pawn", ABILITY_COSTS["pawn"]):
+            return
+        if not self.toppled_pawns[self.turn]:
+            return
+        self.mode = {"type":"pawn_corpse_select"}
+
+    def pawn_respawn_click(self, sq: int):
+        if not self.mode:
+            return
+        if self.mode.get("type") == "pawn_corpse_select":
+            if any(p["sq"] == sq for p in self.toppled_pawns[self.turn]):
+                self.mode = {"type":"pawn_target", "corpse_sq": sq}
+            return
+        if self.mode.get("type") == "pawn_target":
+            if self.board.piece_at(sq):
+                return
+            corpse_sq = self.mode["corpse_sq"]
+            # remove the selected corpse entry
+            self.toppled_pawns[self.turn] = [p for p in self.toppled_pawns[self.turn] if p["sq"] != corpse_sq]
+            self.board.set_piece_at(sq, chess.Piece(chess.PAWN, self._color_bool(self.turn)))
+            self.elixir[self.turn] -= ABILITY_COSTS["pawn"]
+            self.cooldowns[self.turn]["pawn"] = ABILITY_COOLDOWNS["pawn"]
+            self.mode = None
+            self._flip_board_turn()
+            self._end_move_and_advance_turn()
+
+    def knight_double_hop_begin(self, sq: int):
+        if not self.can_use_ability("knight", ABILITY_COSTS["knight"]):
+            return
+        p = self.board.piece_at(sq)
+        if not p or p.piece_type != chess.KNIGHT or p.color != self._color_bool(self.turn):
+            return
+        self.mode = {"type":"knight_first","from":sq}
+
+    def _knight_first_hop_moves(self, from_sq: int) -> List[chess.Move]:
+        moves = []
+        for m in self.board.legal_moves:
+            if m.from_square != from_sq:
+                continue
+            # first hop cannot capture
+            if self.board.piece_at(m.to_square) is not None:
+                continue
+            # and cannot give check
+            self.board.push(m)
+            gives_check = self.board.is_check()
+            self.board.pop()
+            if gives_check:
+                continue
+            moves.append(m)
+        return moves
+
+    def knight_double_hop_click(self, sq: int):
+        if not self.mode:
+            return
+        if self.mode.get("type") == "knight_first":
+            from_sq = self.mode["from"]
+            candidates = self._knight_first_hop_moves(from_sq)
+            chosen = None
+            for m in candidates:
+                if m.to_square == sq:
+                    chosen = m
+                    break
+            if not chosen:
+                return
+            self.board.push(chosen)
+            self.mode = {"type":"knight_second","from":from_sq,"via":sq}
+            return
+        if self.mode.get("type") == "knight_second":
+            via = self.mode["via"]
+            # second hop is a normal legal knight move from the intermediate square
+            chosen = chess.Move(via, sq)
+            if chosen not in self.board.legal_moves:
+                return
+            cap_sq = self._capture_square(chosen)
+            if cap_sq is not None:
+                self._remove_piece_at(cap_sq)
+            self.board.push(chosen)
+            self.elixir[self.turn] -= ABILITY_COSTS["knight"]
+            self.cooldowns[self.turn]["knight"] = ABILITY_COOLDOWNS["knight"]
+            self.mode = None
+            self._end_move_and_advance_turn()
+
+    def bishop_laser_begin(self, sq: int):
+        if not self.can_use_ability("bishop", ABILITY_COSTS["bishop"]):
+            return
+        p = self.board.piece_at(sq)
+        if not p or p.piece_type != chess.BISHOP or p.color != self._color_bool(self.turn):
+            return
+        self.mode = {"type":"bishop_dir","from":sq}
+
+    @staticmethod
+    def _diag_step(from_sq: int, to_sq: int) -> Optional[int]:
+        fx, fy = chess.square_file(from_sq), chess.square_rank(from_sq)
+        tx, ty = chess.square_file(to_sq), chess.square_rank(to_sq)
+        dx, dy = tx - fx, ty - fy
+        if abs(dx) != abs(dy) or dx == 0:
+            return None
+        if dx > 0 and dy > 0:
+            return 9
+        if dx < 0 and dy > 0:
+            return 7
+        if dx > 0 and dy < 0:
+            return -7
+        return -9
+
+    def bishop_laser_click(self, sq: int):
+        if not self.mode or self.mode.get("type") != "bishop_dir":
+            return
+        from_sq = self.mode["from"]
+        step = self._diag_step(from_sq, sq)
+        if step is None:
+            return
+
+        # scan the diagonal to the edge
+        cur = from_sq
+        path: List[int] = []
+        while True:
+            cur += step
+            if cur not in chess.SQUARES:
+                break
+            path.append(cur)
+
+        # ability rule decisions:
+        # - cannot kill a king; if a king is on the diagonal, the laser cannot be fired in that direction
+        # - cap 2 pieces total on the diagonal
+        pieces_on_path: List[Tuple[int,chess.Piece]] = []
+        for s in path:
+            p = self.board.piece_at(s)
+            if p:
+                if p.piece_type == chess.KING:
+                    return
+                pieces_on_path.append((s,p))
+        if len(pieces_on_path) > 2:
+            return
+
+        start_pos = self.sq_to_pos(from_sq)
+        for s, _p in pieces_on_path:
+            self.effects.append({"type":"laser","start":start_pos,"end":self.sq_to_pos(s)})
+            self._remove_piece_at(s)
+
+        # move bishop to the edge square
+        end_sq = path[-1] if path else from_sq
+        bishop_piece = self.board.piece_at(from_sq)
+        if not bishop_piece:
+            return
+        self.board.remove_piece_at(from_sq)
+        self.board.set_piece_at(end_sq, bishop_piece)
+
+        self.elixir[self.turn] -= ABILITY_COSTS["bishop"]
+        self.cooldowns[self.turn]["bishop"] = ABILITY_COOLDOWNS["bishop"]
+        self.mode = None
+        self._flip_board_turn()
+        self._end_move_and_advance_turn()
+
+    def rook_cannon_begin(self, sq: int):
+        if self.cooldowns[self.turn]["rook"] != 0:
+            return
+        p = self.board.piece_at(sq)
+        if not p or p.piece_type != chess.ROOK or p.color != self._color_bool(self.turn):
+            return
+        self.mode = {"type":"rook_target","from":sq}
+
+    def _rook_line_clear(self, from_sq: int, to_sq: int) -> bool:
+        if from_sq == to_sq:
+            return False
+        fx, fy = chess.square_file(from_sq), chess.square_rank(from_sq)
+        tx, ty = chess.square_file(to_sq), chess.square_rank(to_sq)
+        if fx != tx and fy != ty:
+            return False
+        step = 1 if tx > fx else -1 if tx < fx else 8 if ty > fy else -8
+        cur = from_sq + step
+        while cur != to_sq:
+            if self.board.piece_at(cur) is not None:
+                return False
+            cur += step
+        return True
+
+    def rook_cannon_click(self, sq: int):
+        if not self.mode or self.mode.get("type") != "rook_target":
+            return
+        from_sq = self.mode["from"]
+        target_piece = self.board.piece_at(sq)
+        if not target_piece or target_piece.color == self._color_bool(self.turn):
+            return
+        if not self._rook_line_clear(from_sq, sq):
+            return
+
+        cost = 2 if target_piece.piece_type == chess.PAWN else 3 if target_piece.piece_type in (chess.KNIGHT, chess.BISHOP) else 4
+        if self.elixir[self.turn] < cost:
+            return
+        if target_piece.piece_type == chess.KING:
+            return
+
+        self._remove_piece_at(sq)
+        self.effects.append({"type":"boom","pos":self.sq_to_pos(sq),"r":5})
+        self.elixir[self.turn] -= cost
+        self.cooldowns[self.turn]["rook"] = ABILITY_COOLDOWNS["rook"]
+        self.mode = None
+        self._flip_board_turn()
+        self._end_move_and_advance_turn()
+
+    def queen_jump_begin(self, sq: int):
+        if not self.can_use_ability("queen", ABILITY_COSTS["queen"]):
+            return
+        p = self.board.piece_at(sq)
+        if not p or p.piece_type != chess.QUEEN or p.color != self._color_bool(self.turn):
+            return
+        self.mode = {"type":"queen_target","from":sq}
+
+    def queen_jump_click(self, sq: int):
+        if not self.mode or self.mode.get("type") != "queen_target":
+            return
+        from_sq = self.mode["from"]
+        if self.board.piece_at(sq):
+            return
+        p = self.board.piece_at(from_sq)
+        if not p:
+            return
+        self.board.remove_piece_at(from_sq)
+        self.board.set_piece_at(sq, p)
+        self.elixir[self.turn] -= ABILITY_COSTS["queen"]
+        self.cooldowns[self.turn]["queen"] = ABILITY_COOLDOWNS["queen"]
+        self.mode = None
+        self._flip_board_turn()
+        self._end_move_and_advance_turn()
+
+    def king_buff(self):
+        if not self.can_use_ability("king", ABILITY_COSTS["king"]):
+            return
+        # "2 moves to opponent's 1 for 3 turns"
+        # grant 3 future turns where this player gets 1 extra move per turn
+        self.speech_turns[self.turn] = 3
+        self.elixir[self.turn] -= ABILITY_COSTS["king"]
+        self.cooldowns[self.turn]["king"] = ABILITY_COOLDOWNS["king"]
+        self._flip_board_turn()
+        self._end_move_and_advance_turn()
+
+
+# ---------------- MAIN LOOP ----------------
+game = AbilityChess()
+running = True
+
+while running:
+    screen.fill((0,0,0))
+    game.draw_board()
+    game.draw_highlights()
+    game.draw_pieces()
+    game.draw_effects()
+    game.draw_ui()
+
+    for event in pygame.event.get():
+        if event.type==pygame.QUIT:
+            running=False
+
+        elif event.type==pygame.MOUSEBUTTONDOWN:
+            sq = game.get_square(pygame.mouse.get_pos())
+            if sq is None: continue
+            # ability click handling
+            if game.mode:
+                mtype = game.mode.get("type")
+                if mtype in ("pawn_corpse_select","pawn_target"):
+                    game.pawn_respawn_click(sq)
+                    continue
+                if mtype in ("knight_first","knight_second"):
+                    game.knight_double_hop_click(sq)
+                    continue
+                if mtype == "bishop_dir":
+                    game.bishop_laser_click(sq)
+                    continue
+                if mtype == "rook_target":
+                    game.rook_cannon_click(sq)
+                    continue
+                if mtype == "queen_target":
+                    game.queen_jump_click(sq)
+                    continue
+
+            if game.selected is None:
+                p = game.board.piece_at(sq)
+                if p and p.color==(game.turn=="white"):
+                    game.selected=sq
+                    game.legal_moves=[m for m in game.board.legal_moves if m.from_square==sq]
+            else:
+                move = chess.Move(game.selected, sq)
+                if game._push_move(move):
+                    game._end_move_and_advance_turn()
+                    if game.turn == "black":
+                        game.ai_move()
+                        game._end_move_and_advance_turn()
+                else:
+                    game.selected=None
+                    game.legal_moves=[]
+
+        elif event.type==pygame.KEYDOWN:
+            if event.key==pygame.K_1 and game.selected:
+                game.knight_double_hop_begin(game.selected)
+            elif event.key==pygame.K_2 and game.selected:
+                game.bishop_laser_begin(game.selected)
+            elif event.key==pygame.K_3 and game.selected:
+                game.rook_cannon_begin(game.selected)
+            elif event.key==pygame.K_4 and game.selected:
+                game.queen_jump_begin(game.selected)
+            elif event.key==pygame.K_5 and game.selected:
+                # require selecting your king
+                p = game.board.piece_at(game.selected)
+                if p and p.piece_type == chess.KING and p.color == (game.turn=="white"):
+                    game.king_buff()
+            elif event.key==pygame.K_6:
+                game.pawn_respawn_begin()
+            elif event.key == pygame.K_ESCAPE:
+                game.mode = None
+                game.selected = None
+                game.legal_moves = []
+
+    pygame.display.flip()
+
+pygame.quit()
+sys.exit()
